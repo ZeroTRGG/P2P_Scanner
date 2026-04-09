@@ -17,6 +17,7 @@ TOKEN = os.getenv("TELEGRAM_TOKEN")
 CHAT_ID = os.getenv("CHAT_ID")
 THRESHOLD = float(os.getenv("SPREAD_THRESHOLD", "1.0"))
 INTERVAL = int(os.getenv("SCAN_INTERVAL", "900"))
+AMOUNT = float(os.getenv("AMOUNT", "0"))
 
 PAIRS = ["USDT", "BTC", "ETH"]
 FIAT = "UAH"
@@ -29,32 +30,49 @@ BN_HEADERS = {
 
 def binance_price(asset, side):
     try:
-        r = requests.post(
+        payload = {
+            "page": 1, "rows": 20, "payTypes": [], "asset": asset,
+            "tradeType": side, "fiat": FIAT, "publisherType": None, "merchantCheck": False,
+        }
+        if AMOUNT > 0:
+            payload["transAmount"] = str(AMOUNT)
+
+        ads = requests.post(
             "https://p2p.binance.com/bapi/c2c/v2/friendly/c2c/adv/search",
-            json={"page": 1, "rows": 5, "payTypes": [], "asset": asset,
-                  "tradeType": side, "fiat": FIAT, "publisherType": None, "merchantCheck": False},
-            headers=BN_HEADERS, timeout=10,
-        )
-        ads = r.json().get("data", [])
-        return float(ads[0]["adv"]["price"]) if ads else None
+            json=payload, headers=BN_HEADERS, timeout=10,
+        ).json().get("data", [])
+
+        for ad in ads:
+            if AMOUNT > 0:
+                mn = float(ad["adv"]["minSingleTransAmount"])
+                mx = float(ad["adv"]["dynamicMaxSingleTransAmount"])
+                if not (mn <= AMOUNT <= mx):
+                    continue
+            return float(ad["adv"]["price"])
     except Exception as e:
         log.error(f"binance {asset} {side}: {e}")
-        return None
+    return None
 
 
 def bybit_price(asset, side):
     try:
-        r = requests.post(
+        items = requests.post(
             "https://api2.bybit.com/fiat/otc/item/online",
             json={"tokenId": asset, "currencyId": FIAT, "payment": "0",
-                  "side": side, "size": "10", "page": "1", "amount": ""},
+                  "side": side, "size": "20", "page": "1", "amount": str(AMOUNT) if AMOUNT > 0 else ""},
             timeout=10,
-        )
-        items = r.json().get("result", {}).get("items", [])
-        return float(items[0]["price"]) if items else None
+        ).json().get("result", {}).get("items", [])
+
+        for item in items:
+            if AMOUNT > 0:
+                mn = float(item["minAmount"])
+                mx = float(item["maxAmount"])
+                if not (mn <= AMOUNT <= mx):
+                    continue
+            return float(item["price"])
     except Exception as e:
         log.error(f"bybit {asset} {side}: {e}")
-        return None
+    return None
 
 
 def spread(buy, sell):
@@ -67,6 +85,7 @@ def fmt(price):
 
 async def scan():
     out = []
+    amount_tag = f" for {fmt(AMOUNT)} {FIAT}" if AMOUNT > 0 else ""
     for asset in PAIRS:
         buy = binance_price(asset, "BUY")
         sell = binance_price(asset, "SELL")
@@ -74,7 +93,7 @@ async def scan():
             s = spread(buy, sell)
             log.info(f"binance {asset}: {s:.2f}%")
             if s >= THRESHOLD:
-                out.append(f"🟡 *Binance* `{asset}/{FIAT}`\n  Buy: `{fmt(buy)}` → Sell: `{fmt(sell)}`\n  Spread: *{s:.2f}%*")
+                out.append(f"🟡 *Binance* `{asset}/{FIAT}`{amount_tag}\n  Buy: `{fmt(buy)}` → Sell: `{fmt(sell)}`\n  Spread: *{s:.2f}%*")
 
         buy = bybit_price(asset, "1")
         sell = bybit_price(asset, "0")
@@ -82,7 +101,7 @@ async def scan():
             s = spread(buy, sell)
             log.info(f"bybit {asset}: {s:.2f}%")
             if s >= THRESHOLD:
-                out.append(f"🔵 *Bybit* `{asset}/{FIAT}`\n  Buy: `{fmt(buy)}` → Sell: `{fmt(sell)}`\n  Spread: *{s:.2f}%*")
+                out.append(f"🔵 *Bybit* `{asset}/{FIAT}`{amount_tag}\n  Buy: `{fmt(buy)}` → Sell: `{fmt(sell)}`\n  Spread: *{s:.2f}%*")
 
     return out
 
@@ -97,9 +116,11 @@ async def job_scan(ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_start(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    amt = f"{fmt(AMOUNT)} {FIAT}" if AMOUNT > 0 else "not set"
     await upd.message.reply_text(
         f"*P2P Spread Bot*\n\nBinance + Bybit | {', '.join(PAIRS)}/{FIAT}\n"
-        f"threshold: {THRESHOLD}% | every {INTERVAL // 60}min\n\n/scan /status",
+        f"threshold: {THRESHOLD}% | every {INTERVAL // 60}min | amount: {amt}\n\n"
+        f"/scan /status /setamount <value>",
         parse_mode="Markdown",
     )
 
@@ -113,12 +134,25 @@ async def cmd_scan(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_status(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    amt = f"{fmt(AMOUNT)} {FIAT}" if AMOUNT > 0 else "not set"
     await upd.message.reply_text(
-        f"running | threshold: {THRESHOLD}% | interval: {INTERVAL // 60}min | jobs: {len(ctx.job_queue.jobs())}",
+        f"running | threshold: {THRESHOLD}% | interval: {INTERVAL // 60}min | amount: {amt} | jobs: {len(ctx.job_queue.jobs())}",
     )
 
 
+async def cmd_setamount(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    global AMOUNT
+    try:
+        AMOUNT = float(ctx.args[0])
+        await upd.message.reply_text(f"amount set to {fmt(AMOUNT)} {FIAT}")
+    except (IndexError, ValueError):
+        await upd.message.reply_text("usage: /setamount 10000")
+
+
 def main():
+    import asyncio
+    asyncio.set_event_loop(asyncio.new_event_loop())
+
     assert TOKEN, "TELEGRAM_TOKEN not set"
     assert CHAT_ID, "CHAT_ID not set"
 
@@ -126,9 +160,10 @@ def main():
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("scan", cmd_scan))
     app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("setamount", cmd_setamount))
     app.job_queue.run_repeating(job_scan, interval=INTERVAL, first=10)
 
-    log.info(f"started, threshold={THRESHOLD}% interval={INTERVAL}s")
+    log.info(f"started, threshold={THRESHOLD}% interval={INTERVAL}s amount={AMOUNT}")
     app.run_polling(drop_pending_updates=True)
 
 
